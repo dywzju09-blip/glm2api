@@ -69,6 +69,49 @@ def fetch_plan_quota(api_key: str, base_url: str = "") -> dict[str, Any]:
     return {"level": payload.get("level") or "", "windows": windows, "updated_at": time.time()}
 
 
+def classify_quota(data: dict[str, Any]) -> tuple[str, str]:
+    """把 fetch_plan_quota 的成功结果分类为 (state, note)。
+
+    state: "ok" | "exhausted"；note 为耗尽说明（哪些窗口耗尽、何时重置），正常时为空。
+    耗尽口径与调度器 AccountPool.quota_exhausted 一致：
+    remaining<=0 或 percent>=100 视为该窗口已耗尽。
+    """
+    exhausted = [w for w in data.get("windows", [])
+                 if ((w.get("remaining") is not None and w["remaining"] <= 0)
+                     or (w.get("percent") or 0) >= 100)]
+    if not exhausted:
+        return "ok", ""
+    import datetime as _dt
+    parts = []
+    for w in exhausted:
+        reset_at = w.get("reset_at")
+        when = ""
+        if reset_at:
+            try:
+                when = f"，{_dt.datetime.fromtimestamp(reset_at).strftime('%m-%d %H:%M')} 重置"
+            except (ValueError, OSError, OverflowError):
+                pass
+        parts.append(f"{w.get('label')} 窗口已耗尽{when}")
+    return "exhausted", "；".join(parts)
+
+
+def classify_quota_error(exc: Exception) -> tuple[str, str]:
+    """把 fetch_plan_quota 的失败分类为 (state, note)。
+
+    state: "no_plan"（账号侧不可用：Key 无权限/无套餐/欠费 → 置灰并退出调度）
+           "error"  （接口侧异常：网络/超时/接口故障 → 不置灰，保留最后有效数据）
+    """
+    import urllib.error as _urlerror
+    if isinstance(exc, _urlerror.HTTPError) and exc.code in (401, 403):
+        return "no_plan", f"API Key 无效或无权限（HTTP {exc.code}）"
+    message = str(exc)
+    if "业务失败" in message:
+        # 接口明确拒绝：无套餐 / 欠费 / 未开通 CodingPlan
+        return "no_plan", message[:120]
+    # 网络错误、超时、"返回空数据（可能故障中）"等接口侧问题：不归罪账号
+    return "error", message[:120]
+
+
 def fetch_model_usage(api_key: str, base_url: str = "", hours: int = 24) -> dict[str, Any] | None:
     """拉取近 N 小时逐小时用量（best-effort，失败返回 None）。"""
     from datetime import datetime, timedelta

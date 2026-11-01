@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import functools
 import json
 import logging
+import os
+import threading
 import time
 from typing import Any, Generator
 
@@ -144,23 +147,21 @@ def call_with_failover(pool: AccountPool, payload: dict[str, Any], stream: bool,
             if pool.is_client_error(exc):
                 raise
             status = getattr(exc, "status_code", None)
-            # 官方通道的 429 若是并发超限（瞬时性的）：退避后在原账号重试，
-            # 等并发的其他请求完成腾出槽位；若是额度耗尽则重试无意义，直接切换账号。
+            # 官方通道的 429 若是并发超限（瞬时性的）：原账号只退避重试一次，
+            # 再失败立即换号——睡眠期间会占住线程池令牌，忙时原地重试三轮代价过高；
+            # 若是额度耗尽则重试无意义，同样直接切换账号。
             if status == 429 and rt.is_official and not pool.is_quota_error(exc):
-                for attempt in range(3):
-                    time.sleep(1.5)
-                    try:
-                        result, kind = _invoke_chat(rt, payload, stream)
-                        logger.info("官方通道并发超限重试成功 attempt=%s account=%s", attempt + 1, rt.id)
-                        return rt, result, kind
-                    except UpstreamAPIError as retry_exc:
-                        exc = retry_exc
-                        if getattr(retry_exc, "status_code", None) != 429:
-                            break
+                time.sleep(1.5)
+                try:
+                    result, kind = _invoke_chat(rt, payload, stream)
+                    logger.info("官方通道并发超限重试成功 account=%s", rt.id)
+                    return rt, result, kind
+                except UpstreamAPIError as retry_exc:
+                    exc = retry_exc
                 pool.mark_failure(rt.id, exc)
                 exclude.add(rt.id)
                 last_exc = exc
-                logger.warning("官方通道重试后仍失败 account=%s error=%s", rt.id, str(exc)[:200])
+                logger.warning("官方通道并发超限,切换账号 account=%s error=%s", rt.id, str(exc)[:200])
                 continue
             pool.mark_failure(rt.id, exc)
             exclude.add(rt.id)
@@ -303,7 +304,70 @@ def list_models(request: Request):
                                        for m in models]}
 
 
+# ---------------------------------------------------------------------------
+# 在飞请求闸（2026-10-07 淤塞三连后的背压治理）
+# 任何io 线程池令牌(600)被长回合占满时，超额请求在池外静默排队 → 客户端超时重试
+# → 并发数滚雪球(347→1131→1597)。治理：端点入口计数，超过 MAX_INFLIGHT 立刻
+# 429 快失败（客户端退避重试），绝不静默排队。闸值低于令牌数，给管理接口留余量。
+# ---------------------------------------------------------------------------
+_INFLIGHT = 0
+_INFLIGHT_LOCK = threading.Lock()
+MAX_INFLIGHT = int(os.environ.get("MAX_INFLIGHT_REQUESTS", "500"))
+
+
+def _acquire_inflight() -> bool:
+    global _INFLIGHT
+    with _INFLIGHT_LOCK:
+        if _INFLIGHT >= MAX_INFLIGHT:
+            return False
+        _INFLIGHT += 1
+        return True
+
+
+def _release_inflight() -> None:
+    global _INFLIGHT
+    with _INFLIGHT_LOCK:
+        _INFLIGHT = max(0, _INFLIGHT - 1)
+
+
+def _inflight_now() -> int:
+    with _INFLIGHT_LOCK:
+        return _INFLIGHT
+
+
+async def _release_on_close(iterator):
+    """流式响应的包膜：流结束（含客户端断开）时才归还令牌。"""
+    try:
+        async for chunk in iterator:
+            yield chunk
+    finally:
+        _release_inflight()
+
+
+def _gated(fn):
+    """端点在飞闸：超额 429 快失败，绝不静默排队。
+
+    非流式响应：端点返回即归还；流式响应：包住 body_iterator，
+    流发完/断开才归还——长回合全程占住名额，这正是要管控的对象。"""
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        if not _acquire_inflight():
+            return _error_response("服务繁忙，请稍后重试", 429, "rate_limit")
+        try:
+            resp = fn(*args, **kwargs)
+        except Exception:
+            _release_inflight()
+            raise
+        if isinstance(resp, StreamingResponse):
+            resp.body_iterator = _release_on_close(resp.body_iterator)
+        else:
+            _release_inflight()
+        return resp
+    return wrapper
+
+
 @router.post("/v1/chat/completions")
+@_gated
 def chat_completions(request: Request, payload: dict = Body(...)):
     state = request.app.state
     db: Database = state.db
@@ -350,6 +414,7 @@ def chat_completions(request: Request, payload: dict = Body(...)):
 
 
 @router.post("/v1/messages")
+@_gated
 def anthropic_messages(request: Request, payload: dict = Body(...)):
     state = request.app.state
     db: Database = state.db
@@ -428,6 +493,7 @@ def anthropic_messages(request: Request, payload: dict = Body(...)):
 
 
 @router.post("/v1/responses")
+@_gated
 def openai_responses(request: Request, payload: dict = Body(...)):
     """OpenAI Responses 协议（Codex 等客户端使用）。"""
     state = request.app.state
@@ -506,6 +572,7 @@ def openai_responses(request: Request, payload: dict = Body(...)):
 
 
 @router.post("/v1/images/generations")
+@_gated
 def images_generations(request: Request, payload: dict = Body(...)):
     state = request.app.state
     db: Database = state.db

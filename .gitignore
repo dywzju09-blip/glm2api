@@ -1,8 +1,12 @@
 .venv/
 venv/
 data/
+data-val/
 __pycache__/
 *.pyc
 .env
+.env.bak*
+*.bak*
+.bak-*/
 _ref/
 .DS_Store

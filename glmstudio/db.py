@@ -90,6 +90,8 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "delete_conversation": True,
     "busy_max_retries": 8,
     "busy_retry_interval": 2.0,
+    # 官方账号额度探测间隔（秒）：探测线程据此拉取 CodingPlan 额度并更新置灰状态
+    "quota_probe_interval": 300,
 }
 
 ACCOUNT_FIELDS = (
@@ -124,6 +126,14 @@ class Database:
             self._conn.execute("ALTER TABLE accounts ADD COLUMN quota_json TEXT NOT NULL DEFAULT ''")
         if "quota_at" not in cols:
             self._conn.execute("ALTER TABLE accounts ADD COLUMN quota_at REAL NOT NULL DEFAULT 0")
+        if "quota_state" not in cols:
+            # 额度探测结论：''(未探测) | ok | exhausted | no_plan | error
+            self._conn.execute(
+                "ALTER TABLE accounts ADD COLUMN quota_state TEXT NOT NULL DEFAULT ''")
+        if "quota_note" not in cols:
+            # 人读原因（哪个窗口耗尽/何时重置、业务失败 msg 等），随探测更新
+            self._conn.execute(
+                "ALTER TABLE accounts ADD COLUMN quota_note TEXT NOT NULL DEFAULT ''")
 
     # ---------- 基础 ----------
     def execute(self, sql: str, params: tuple = ()) -> None:
@@ -236,12 +246,25 @@ class Database:
             self._conn.commit()
 
     def save_quota(self, account_id: int, quota: dict) -> None:
+        """成功拉到额度：写 quota_json + 顺带写探测结论（classify_quota）。"""
         import json as _json
+        from .quota import classify_quota
+        state, note = classify_quota(quota)
         with self._lock:
             self._conn.execute(
-                "UPDATE accounts SET quota_json=?, quota_at=? WHERE id=?",
+                "UPDATE accounts SET quota_json=?, quota_at=?, quota_state=?, quota_note=?"
+                " WHERE id=?",
                 (_json.dumps(quota, ensure_ascii=False), quota.get("updated_at", time.time()),
-                 account_id),
+                 state, note, account_id),
+            )
+            self._conn.commit()
+
+    def save_quota_state(self, account_id: int, state: str, note: str) -> None:
+        """只写探测结论（拉取失败路径）：不动 quota_json，保留最后一次有效数据。"""
+        with self._lock:
+            self._conn.execute(
+                "UPDATE accounts SET quota_state=?, quota_note=? WHERE id=?",
+                (state, note[:200], account_id),
             )
             self._conn.commit()
 

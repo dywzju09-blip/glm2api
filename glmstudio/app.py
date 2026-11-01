@@ -52,35 +52,76 @@ def _start_maintenance(db, pool) -> None:
                 logger.warning("清理用量事件失败: %s", exc)
 
     def quota_worker() -> None:
+        """官方账号状态探测：固定 5 分钟一轮（settings.quota_probe_interval 可调）。
+
+        每轮拉取全部官方账号（含手动禁用的，便于面板展示其额度状态）的
+        CodingPlan 额度并写探测结论：
+          拉取成功  → quota_state = ok / exhausted（哪个窗口耗尽、何时重置）
+          业务失败  → quota_state = no_plan（无套餐/欠费/Key 无效 → 置灰退出调度）
+          接口故障  → quota_state = error（网络/超时，不置灰，保留最后有效数据）
+        结论由 _eligible() 消费：充值/套餐生效后下一轮探测自动恢复，无需人工干预。
+        """
         import time
+        from collections import Counter
         from . import quota as quota_mod
         while True:
-            # 高水位自适应：任一窗口用量 ≥80% 时加密到 3 分钟一轮，平时 15 分钟
-            time.sleep(180)
+            interval = max(60, int(db.get_settings().get("quota_probe_interval", 300)))
+            time.sleep(interval)
+            stats: Counter = Counter()
             try:
-                hot = False
                 for row in db.list_accounts():
-                    if row["type"] != "official" or row["status"] != "active":
-                        continue
+                    if row["type"] != "official":
+                        continue  # 网页账号无额度接口：保持失败驱动 + 手动测试
+                    account_id = int(row["id"])
                     try:
                         data = quota_mod.fetch_plan_quota(row["secret"], row["base_url"])
-                        db.save_quota(int(row["id"]), data)
-                        pool.update_quota_cache(int(row["id"]), data)
-                        if any((w.get("percent") or 0) >= 80 for w in data.get("windows", [])):
-                            hot = True
+                        db.save_quota(account_id, data)
+                        pool.update_quota_cache(account_id, data)
                     except Exception as exc:  # noqa: BLE001
-                        logger.debug("账号额度刷新失败 id=%s error=%s", row["id"], exc)
+                        state, note = quota_mod.classify_quota_error(exc)
+                        db.save_quota_state(account_id, state, note)
+                        pool.update_quota_state_cache(account_id, state, note)
+                        if row["status"] == "active":
+                            stats[state] += 1
+                            logger.info("账号探测异常 id=%s name=%s state=%s note=%s",
+                                        row["id"], row["name"], state, note)
+                        continue
+                    if row["status"] == "active":
+                        from .quota import classify_quota
+                        stats[classify_quota(data)[0]] += 1
             except Exception as exc:  # noqa: BLE001
-                logger.warning("额度刷新循环异常: %s", exc)
-            if not hot:
-                time.sleep(720)  # 无高水位账号：补足到 15 分钟一轮
+                logger.warning("额度探测循环异常: %s", exc)
+            if stats:
+                logger.info("账号探测完成（%ss 一轮）: 正常=%s 窗口耗尽=%s 无套餐/欠费=%s 接口异常=%s",
+                            interval, stats.get("ok", 0), stats.get("exhausted", 0),
+                            stats.get("no_plan", 0), stats.get("error", 0))
 
     threading.Thread(target=worker, daemon=True, name="maintenance").start()
     threading.Thread(target=quota_worker, daemon=True, name="quota-refresh").start()
 
 
+async def _tune_threadpool() -> None:
+    # 同步端点与同步流式转发共享 anyio 默认线程池(默认仅 40 令牌),
+    # 高并发长流式请求会把令牌占满,后续请求排队直至客户端超时
+    # 2026-10-04 淤塞事故：批量跑题叠加规则命中缓冲流，347 条连接挤爆 200 令牌，
+    # 连 /health 都排不上队导致 unhealthy。令牌提到 600，并把 health 改为 async
+    # （走事件循环不占令牌，淤塞时也能立刻应答，探活不再误判）
+    import anyio.to_thread
+    limiter = anyio.to_thread.current_default_thread_limiter()
+    limiter.total_tokens = 600
+    logger.info("anyio 线程池令牌调整为 %s", limiter.total_tokens)
+
+    # 2026-10-07 冻结事故（事件循环整体卡死、CPU 0%）：注册 USR1 栈转储——
+    # 再冻结时 `docker kill -s USR1 <容器>` 即可在日志里拿到全线程栈
+    import faulthandler
+    import signal
+    faulthandler.register(signal.SIGUSR1)
+    logger.info("faulthandler 已注册 SIGUSR1（冻结诊断探针）")
+
+
 def create_app() -> FastAPI:
-    app = FastAPI(title="GLM Studio", version=__version__, docs_url=None, redoc_url=None)
+    app = FastAPI(title="GLM Studio", version=__version__, docs_url=None, redoc_url=None,
+                  on_startup=[_tune_threadpool])
     app.add_middleware(
         CORSMiddleware,
         allow_origins=["*"],
@@ -114,7 +155,8 @@ def create_app() -> FastAPI:
         return RedirectResponse("/admin")
 
     @app.get("/health", include_in_schema=False)
-    def health():
+    async def health():
+        # async：走事件循环、不占 anyio 线程池令牌——线程池淤塞时探活也能应答
         accounts = pool.all_runtimes()
         return {
             "status": "ok",

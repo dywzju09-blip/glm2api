@@ -97,13 +97,14 @@
 
   const TYPE_LABEL = { web: "网页账号", guest: "游客", official: "官方Key" };
   const TYPE_CLASS = { web: "web", guest: "guest", official: "official" };
-  const STATE_LABEL = { active: "正常", cooldown: "冷却中", exhausted: "已限额", disabled: "已禁用" };
+  const STATE_LABEL = { active: "正常", cooldown: "冷却中", exhausted: "已限额", no_plan: "无套餐/欠费", disabled: "已禁用" };
 
   function stateBadge(a) {
     if (a.state === "cooldown" && a.cooldown_left > 0) {
       return `<span class="badge state-cooldown">冷却 ${a.cooldown_left}s</span>`;
     }
-    return `<span class="badge state-${a.state}">${STATE_LABEL[a.state] || a.state}</span>`;
+    const title = a.quota_note ? ` title="${esc(a.quota_note)}"` : "";
+    return `<span class="badge state-${a.state}"${title}>${STATE_LABEL[a.state] || a.state}</span>`;
   }
 
   // ---------- 页面：仪表盘 ----------
@@ -199,9 +200,16 @@
   }
 
   // ---------- 页面：账号池 ----------
+  function quotaNote(a) {
+    if (!a.quota_note) return "";
+    const cls = a.quota_state === "error" ? "quota-note-err" : "quota-note-bad";
+    return `<div class="${cls}" title="${esc(a.quota_note)}">${esc(a.quota_note)}</div>`;
+  }
+
   function quotaBars(a) {
     const q = a.quota;
     if (!q || !q.windows || !q.windows.length) {
+      if (a.quota_note) return quotaNote(a);   // 无套餐/欠费或接口异常：直接给结论
       return `<span class="muted" style="font-size:11px">点击「测试」拉取官方额度</span>`;
     }
     const level = q.level ? `<span class="badge official" style="margin-left:6px">${esc(q.level)} 档</span>` : "";
@@ -216,7 +224,7 @@
       </div>`;
     }).join("");
     const updated = q.updated_at ? `<div class="muted" style="font-size:10.5px;margin-top:3px">${ago(q.updated_at)}更新</div>` : "";
-    return `<div style="display:flex;flex-direction:column;gap:4px">${bars}${updated}</div>${level}`;
+    return `<div style="display:flex;flex-direction:column;gap:4px">${bars}${quotaNote(a)}${updated}</div>${level}`;
   }
 
   function usageCell(a) {
@@ -230,7 +238,7 @@
   async function viewAccounts() {
     const data = await api("/accounts");
     const rows = data.accounts.map((a) => `
-      <tr>
+      <tr class="${["no_plan", "exhausted", "disabled"].includes(a.state) ? "row-dim" : ""}">
         <td><b>${esc(a.name)}</b><br><span class="muted" style="font-size:11px">${esc(a.note || a.secret_preview)}</span></td>
         <td><span class="badge ${TYPE_CLASS[a.type]}">${TYPE_LABEL[a.type]}</span></td>
         <td>${stateBadge(a)}</td>

@@ -223,9 +223,15 @@ body {
 .badge.state-active { background: var(--green-soft); color: var(--green); }
 .badge.state-cooldown { background: var(--amber-soft); color: var(--amber); }
 .badge.state-exhausted { background: var(--blue-soft); color: var(--blue); }
+.badge.state-no_plan { background: var(--red-soft); color: var(--red); }
 .badge.state-disabled { background: var(--red-soft); color: var(--red); }
 .badge.ok { background: var(--green-soft); color: var(--green); }
 .badge.fail { background: var(--red-soft); color: var(--red); }
+
+/* 不可用账号行整体置灰（无套餐/欠费、已限额、已禁用） */
+tr.row-dim > td { opacity: .55; }
+.quota-note-bad { font-size: 11px; color: var(--red); word-break: break-all; margin-top: 2px; }
+.quota-note-err { font-size: 11px; color: var(--amber); word-break: break-all; margin-top: 2px; }
 
 /* ---------- 表格 ---------- */
 .table-wrap { overflow-x: auto; }

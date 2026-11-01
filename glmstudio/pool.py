@@ -245,8 +245,14 @@ class AccountPool:
             return False
         if float(row["cooldown_until"] or 0) > time.time():
             return False
-        if rt.is_official and self.quota_exhausted(row):
-            return False
+        if rt.is_official:
+            # 探测结论优先：no_plan（无套餐/欠费/Key 无效）与 exhausted（窗口耗尽）
+            # 都不可调度；error（额度接口自身故障）不拦截——账号本身可能仍是好的
+            quota_state = str(row.get("quota_state") or "")
+            if quota_state in ("no_plan", "exhausted"):
+                return False
+            if self.quota_exhausted(row):
+                return False
         usage = self.db.account_window_usage(rt.id)
         if int(row["limit_daily"] or 0) > 0 and usage["req_today"] >= int(row["limit_daily"]):
             return False
@@ -259,11 +265,23 @@ class AccountPool:
     def update_quota_cache(self, account_id: int, quota: dict[str, Any]) -> None:
         """额度刷新后同步内存里的账号行，使调度立即可见（无需整体 reload）。"""
         import json as _json
+        from .quota import classify_quota
+        state, note = classify_quota(quota)
         rt = self.runtime(account_id)
         if rt:
             with self._lock:
                 rt.row["quota_json"] = _json.dumps(quota, ensure_ascii=False)
                 rt.row["quota_at"] = quota.get("updated_at", time.time())
+                rt.row["quota_state"] = state
+                rt.row["quota_note"] = note
+
+    def update_quota_state_cache(self, account_id: int, state: str, note: str) -> None:
+        """探测失败路径：只同步结论到内存（quota_json 保留最后一次有效数据）。"""
+        rt = self.runtime(account_id)
+        if rt:
+            with self._lock:
+                rt.row["quota_state"] = state
+                rt.row["quota_note"] = note[:200]
 
     def candidates(self, channel: str | None, exclude: set[int],
                    max_count: int = 3) -> list[AccountRuntime]:

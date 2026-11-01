@@ -57,22 +57,36 @@ def _parse_quota(row: dict[str, Any]) -> dict[str, Any] | None:
 
 
 def _refresh_quota(db: Database, pool: AccountPool, row: dict[str, Any]) -> str:
-    """拉取官方账号的 CodingPlan 真实额度并存库，返回错误信息（空=成功）。"""
+    """拉取官方账号的 CodingPlan 真实额度并存库，返回错误信息（空=成功）。
+
+    成功/失败都会写探测结论（quota_state / quota_note），与探测线程同口径；
+    失败时不动 quota_json（保留最后一次有效数据）。
+    """
     if row["type"] != "official":
         return ""
+    account_id = int(row["id"])
     try:
         data = quota_mod.fetch_plan_quota(row["secret"], row["base_url"])
-        db.save_quota(int(row["id"]), data)
-        pool.update_quota_cache(int(row["id"]), data)
+        db.save_quota(account_id, data)
+        pool.update_quota_cache(account_id, data)
         return ""
     except Exception as exc:  # noqa: BLE001
-        return f"额度拉取失败: {str(exc)[:150]}"
+        qstate, qnote = quota_mod.classify_quota_error(exc)
+        db.save_quota_state(account_id, qstate, qnote)
+        pool.update_quota_state_cache(account_id, qstate, qnote)
+        prefix = "无套餐/欠费" if qstate == "no_plan" else "额度接口异常"
+        return f"{prefix}: {str(exc)[:150]}"
+
+
+# 账号列表展示顺序：可用的放最上面，不可用的沉底；同组内保持 priority,id 序
+_STATE_ORDER = {"active": 0, "cooldown": 1, "exhausted": 2, "no_plan": 3, "disabled": 4}
 
 
 def _account_view(db: Database, pool: AccountPool, row: dict[str, Any]) -> dict[str, Any]:
     usage = db.account_window_usage(int(row["id"]))
     total_7d = usage["ok_7d"] + usage["err_7d"]
     cooldown_left = max(0.0, float(row["cooldown_until"] or 0) - time.time())
+    quota_state = str(row.get("quota_state") or "")
     limited = (int(row["limit_daily"] or 0) > 0 and usage["req_today"] >= int(row["limit_daily"])) or \
               (int(row["limit_5h"] or 0) > 0 and usage["tokens_5h"] >= int(row["limit_5h"])) or \
               (int(row["limit_7d"] or 0) > 0 and usage["tokens_7d"] >= int(row["limit_7d"])) or \
@@ -81,7 +95,9 @@ def _account_view(db: Database, pool: AccountPool, row: dict[str, Any]) -> dict[
         state = "disabled"
     elif cooldown_left > 0:
         state = "cooldown"
-    elif limited:
+    elif row["type"] == "official" and quota_state == "no_plan":
+        state = "no_plan"   # 无套餐/欠费/Key 无效：置灰且不参与调度
+    elif limited or (row["type"] == "official" and quota_state == "exhausted"):
         state = "exhausted"
     else:
         state = "active"
@@ -92,6 +108,8 @@ def _account_view(db: Database, pool: AccountPool, row: dict[str, Any]) -> dict[
             "last_used_at", "created_at")},
         "secret_preview": _mask_secret(str(row["secret"])),
         "quota": _parse_quota(row),
+        "quota_state": quota_state,
+        "quota_note": str(row.get("quota_note") or ""),
         "state": state,
         "cooldown_left": round(cooldown_left),
         "usage": usage,
@@ -114,7 +132,13 @@ def overview(request: Request):
         "success_rate_7d": round(usage["week_ok"] * 100 / week_requests, 1) if week_requests else None,
         "counts": {
             "accounts_total": len(accounts),
-            "accounts_active": sum(1 for a in accounts if a["status"] == "active"),
+            # 可用口径与调度器一致：status=active 且官方账号未被探测置灰/耗尽
+            "accounts_active": sum(
+                1 for a in accounts
+                if a["status"] == "active"
+                and not (a["type"] == "official"
+                         and str(a.get("quota_state") or "") in ("no_plan", "exhausted"))
+                and not (a["type"] == "official" and AccountPool.quota_exhausted(a))),
             "web_accounts": sum(1 for a in accounts if a["type"] != "official"),
             "official_accounts": sum(1 for a in accounts if a["type"] == "official"),
             "keys_total": len(db.list_keys()),
@@ -131,8 +155,12 @@ def overview(request: Request):
 def list_accounts(request: Request):
     _admin(request)
     state = request.app.state
-    return {"accounts": [_account_view(state.db, state.pool, row)
-                         for row in state.db.list_accounts()]}
+    views = [_account_view(state.db, state.pool, row)
+             for row in state.db.list_accounts()]
+    # 能用的排最上面（正常 → 冷却 → 已限额 → 无套餐/欠费 → 已禁用），同组内按优先级
+    views.sort(key=lambda v: (_STATE_ORDER.get(v["state"], 9),
+                              int(v["priority"]), int(v["id"])))
+    return {"accounts": views}
 
 
 @router.post("/accounts")
